@@ -1,28 +1,43 @@
 #include <Arduino.h>
 #include <esp_timer.h>
+#include <math.h>
 #include "amt103.h"
 #include "mt6701.h"
 #include "tca9548a.h"
-#include "board_pins.h"
-#include <math.h>
+#include "profiles.h"
 
-enum AngleId {
-    Angle_Turret,
-    Angle_Shoulder,
-    Angle_LittleNolan,
-    Angle_BigNolan,
-    Angle_Count
-};
+const ProfileId selectedProfile = Profile_TurretOnly;
 
 typedef struct {
-    MT6701 turret;
-    MT6701 shoulder;
-    MT6701 littleNolan;
-    AMT103 bigNolan;
-} Sensors;
+    const Mt6701Setup* setup;
+    MT6701* device;
+} ActiveMt6701;
 
 typedef struct {
-    Sensors sensors;
+    const Amt103Setup* setup;
+    AMT103* device;
+} ActiveAmt103;
+
+typedef struct {
+    ActiveMt6701 mt6701s[MT6701_COUNT];
+    size_t mt6701Count;
+    ActiveAmt103 amt103s[AMT103_COUNT];
+    size_t amt103Count;
+} ActiveDevices;
+
+typedef struct {
+    bool started;
+    bool sampleAvailable;
+    int64_t lastSuccessUs;
+} ComponentStatus;
+
+typedef struct {
+    MT6701 mt6701s[MT6701_COUNT];
+    AMT103 amt103s[AMT103_COUNT];
+    ProfileSelection profile;
+    ActiveDevices active;
+    ComponentStatus status[Component_Count];
+    bool running;
     int64_t screenRefreshUs;
     uint32_t rowsPerHeader;
     uint32_t idleDelayMs;
@@ -31,122 +46,247 @@ typedef struct {
     uint32_t displayedRows;
 } Application;
 
+Application applicationState = {};
 
-void initSensors(Application* app){
-    /*
-    app->sensors.bigNolan.config = {
-        .pinA = Pin_BigNolan_ChannelA,
-        .pinB = Pin_BigNolan_ChannelB,
-        .pulsesPerRevolution = 2048,
-        .directionSign = 1
-    };
-    amt103Start(&app->sensors.bigNolan);
-    */
-
-    const uint32_t busFrequencyHz = 100000;
-    const uint16_t busTimeoutMs = 5;
-    Wire.begin(Pin_SDA, Pin_SCL, busFrequencyHz);
-    Wire.setTimeOut(busTimeoutMs);
-
-    const uint8_t multiplexerAddress = 0x70;
-    const uint8_t turretChannel = 0;
-    tca9548aSelectChannel(&Wire, multiplexerAddress, turretChannel);
-
-    app->sensors.turret.config = {
-        .bus = &Wire,
-        .address = 0x06,
-        .directionSign = 1,
-        .zeroOffsetDegrees = 0.0
-    };
-    app->sensors.shoulder.config = {
-        .bus = NULL,
-        .address = 0x06,
-        .directionSign = 1,
-        .zeroOffsetDegrees = 0.0
-    };
-    app->sensors.littleNolan.config = {
-        .bus = NULL,
-        .address = 0x06,
-        .directionSign = 1,
-        .zeroOffsetDegrees = 0.0
-    };
+static bool availableGpio(uint8_t pin) {
+    return pin > 0 && pin <= 21 && pin != 3 && pin != 19 && pin != 20;
 }
 
+const char* validateInventory(void) {
+    if (!availableGpio(i2cWiring.sdaPin) || !availableGpio(i2cWiring.sclPin) ||
+        i2cWiring.sdaPin == i2cWiring.sclPin) {
+        return "I2C pins overlap or use a reserved/unsupported GPIO.";
+    }
+    if (i2cWiring.frequencyHz == 0 || i2cWiring.frequencyHz > 400000 ||
+        i2cWiring.timeoutMs == 0 || i2cWiring.muxAddress < 0x70 || i2cWiring.muxAddress > 0x77) {
+        return "Invalid I2C bus or multiplexer settings.";
+    }
 
-Application applicationState = {};
+    bool assignedIds[Component_Count] = {};
+    for (size_t i = 0; i < MT6701_COUNT; ++i) {
+        const Mt6701Setup* sensor = &mt6701Setup[i];
+        if (sensor->id < 0 || sensor->id >= Component_I2cBus || assignedIds[sensor->id]) {
+            return "Duplicate or invalid sensor ID.";
+        }
+        assignedIds[sensor->id] = true;
+        if (sensor->name == NULL || sensor->muxChannel >= 8 ||
+            (sensor->address != 0x06 && sensor->address != 0x46) ||
+            (sensor->directionSign != 1 && sensor->directionSign != -1) ||
+            !isfinite(sensor->zeroOffsetDegrees)) {
+            return "Invalid MT6701 configuration.";
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (sensor->muxChannel == mt6701Setup[j].muxChannel &&
+                sensor->address == mt6701Setup[j].address) {
+                return "Two MT6701s share an address on the same mux channel.";
+            }
+        }
+    }
+
+    for (size_t i = 0; i < AMT103_COUNT; ++i) {
+        const Amt103Setup* sensor = &amt103Setup[i];
+        if (sensor->id < 0 || sensor->id >= Component_I2cBus || assignedIds[sensor->id]) {
+            return "Duplicate or invalid sensor ID.";
+        }
+        assignedIds[sensor->id] = true;
+        if (sensor->name == NULL || !availableGpio(sensor->pinA) || !availableGpio(sensor->pinB) ||
+            sensor->pinA == sensor->pinB || sensor->pulsesPerRevolution <= 0 ||
+            (sensor->directionSign != 1 && sensor->directionSign != -1)) {
+            return "Invalid AMT103 configuration.";
+        }
+        if (sensor->pinA == i2cWiring.sdaPin || sensor->pinA == i2cWiring.sclPin ||
+            sensor->pinB == i2cWiring.sdaPin || sensor->pinB == i2cWiring.sclPin) {
+            return "AMT103 pins overlap the shared I2C pins.";
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (sensor->pinA == amt103Setup[j].pinA || sensor->pinA == amt103Setup[j].pinB ||
+                sensor->pinB == amt103Setup[j].pinA || sensor->pinB == amt103Setup[j].pinB) {
+                return "Two AMT103s share a GPIO.";
+            }
+        }
+    }
+    for (int id = Component_Turret; id < Component_I2cBus; ++id) {
+        if (!assignedIds[id]) {
+            return "A sensor ID has no inventory entry.";
+        }
+    }
+    return NULL;
+}
+
+const char* validateProfile(const ProfileSelection* profile) {
+    if (profile->name == NULL) {
+        return "Unknown profile.";
+    }
+    if (profile->enabled[Component_Multiplexer] && !profile->enabled[Component_I2cBus]) {
+        return "Multiplexer requires the I2C bus.";
+    }
+    for (size_t i = 0; i < MT6701_COUNT; ++i) {
+        if (profile->enabled[mt6701Setup[i].id] &&
+            (!profile->enabled[Component_I2cBus] || !profile->enabled[Component_Multiplexer])) {
+            return "An MT6701 requires both the I2C bus and multiplexer.";
+        }
+    }
+    return NULL;
+}
+
+void buildActivePlan(Application* app) {
+    app->active = {};
+    for (size_t i = 0; i < MT6701_COUNT; ++i) {
+        if (app->profile.enabled[mt6701Setup[i].id]) {
+            ActiveMt6701 entry = {&mt6701Setup[i], &app->mt6701s[i]};
+            app->active.mt6701s[app->active.mt6701Count++] = entry;
+        }
+    }
+    for (size_t i = 0; i < AMT103_COUNT; ++i) {
+        if (app->profile.enabled[amt103Setup[i].id]) {
+            ActiveAmt103 entry = {&amt103Setup[i], &app->amt103s[i]};
+            app->active.amt103s[app->active.amt103Count++] = entry;
+        }
+    }
+}
+
+bool startActiveDevices(Application* app) {
+    if (app->profile.enabled[Component_I2cBus]) {
+        if (!Wire.begin(i2cWiring.sdaPin, i2cWiring.sclPin, i2cWiring.frequencyHz)) {
+            Serial.println("I2C startup failed.");
+            return false;
+        }
+        Wire.setTimeOut(i2cWiring.timeoutMs);
+        app->status[Component_I2cBus].started = true;
+    }
+    if (app->profile.enabled[Component_Multiplexer]) {
+        Wire.beginTransmission(i2cWiring.muxAddress);
+        if (Wire.endTransmission() != 0) {
+            Serial.println("Multiplexer did not respond.");
+            return false;
+        }
+        app->status[Component_Multiplexer].started = true;
+    }
+    for (size_t i = 0; i < app->active.mt6701Count; ++i) {
+        ActiveMt6701* entry = &app->active.mt6701s[i];
+        entry->device->config = {
+            .bus = &Wire,
+            .address = entry->setup->address,
+            .directionSign = entry->setup->directionSign,
+            .zeroOffsetDegrees = entry->setup->zeroOffsetDegrees
+        };
+        app->status[entry->setup->id].started = true;
+    }
+    for (size_t i = 0; i < app->active.amt103Count; ++i) {
+        ActiveAmt103* entry = &app->active.amt103s[i];
+        entry->device->config = {
+            .pinA = entry->setup->pinA,
+            .pinB = entry->setup->pinB,
+            .pulsesPerRevolution = entry->setup->pulsesPerRevolution,
+            .directionSign = entry->setup->directionSign
+        };
+        amt103Start(entry->device);
+        app->status[entry->setup->id].started = true;
+    }
+    return true;
+}
+
+void captureAngles(Application* app, double angles[Component_Count]) {
+    for (size_t i = 0; i < Component_Count; ++i) {
+        angles[i] = NAN;
+    }
+    for (size_t i = 0; i < app->active.mt6701Count; ++i) {
+        const ActiveMt6701* entry = &app->active.mt6701s[i];
+        if (tca9548aSelectChannel(&Wire, i2cWiring.muxAddress, entry->setup->muxChannel)) {
+            angles[entry->setup->id] = captureMt6701Angle(entry->device);
+        }
+    }
+    for (size_t i = 0; i < app->active.amt103Count; ++i) {
+        const ActiveAmt103* entry = &app->active.amt103s[i];
+        angles[entry->setup->id] = captureAmt103Angle(entry->device);
+    }
+    int64_t nowUs = esp_timer_get_time();
+    for (int id = Component_Turret; id < Component_I2cBus; ++id) {
+        app->status[id].sampleAvailable = isfinite(angles[id]);
+        if (app->status[id].sampleAvailable) {
+            app->status[id].lastSuccessUs = nowUs;
+        }
+    }
+}
+
+static void printAngle(double angle) {
+    if (isfinite(angle)) {
+        Serial.printf(" | %16.2f", angle);
+    } else {
+        Serial.printf(" | %16s", "--");
+    }
+}
+
+void printScreen(const ActiveDevices* active, const double angles[Component_Count],
+                 int64_t elapsedUs, bool showHeader) {
+    const int64_t microsecondsPerMillisecond = 1000;
+    const uint64_t millisecondsPerSecond = 1000;
+    if (showHeader) {
+        Serial.print("   Time (s)");
+        for (size_t i = 0; i < active->mt6701Count; ++i) {
+            Serial.printf(" | %16s", active->mt6701s[i].setup->name);
+        }
+        for (size_t i = 0; i < active->amt103Count; ++i) {
+            Serial.printf(" | %16s", active->amt103s[i].setup->name);
+        }
+        Serial.println("  (degrees)");
+    }
+    uint64_t elapsedMs = elapsedUs / microsecondsPerMillisecond;
+    Serial.printf("%8llu.%03u", (unsigned long long)(elapsedMs / millisecondsPerSecond),
+                  (unsigned)(elapsedMs % millisecondsPerSecond));
+    for (size_t i = 0; i < active->mt6701Count; ++i) {
+        printAngle(angles[active->mt6701s[i].setup->id]);
+    }
+    for (size_t i = 0; i < active->amt103Count; ++i) {
+        printAngle(angles[active->amt103s[i].setup->id]);
+    }
+    Serial.println();
+}
 
 void setup() {
     Serial.begin(115200);
     delay(1000);
-
     Application* app = &applicationState;
     app->screenRefreshUs = 100000;
     app->rowsPerHeader = 30;
     app->idleDelayMs = 1;
+    app->profile = getProfileSelection(selectedProfile);
 
-    initSensors(app);
-
+    const char* error = validateInventory();
+    if (error == NULL) {
+        error = validateProfile(&app->profile);
+    }
+    if (error != NULL) {
+        Serial.printf("Configuration rejected: %s\n", error);
+        return;
+    }
+    buildActivePlan(app);
+    Serial.printf("Profile: %s | MT6701: %u | AMT103: %u\n", app->profile.name,
+                  (unsigned)app->active.mt6701Count, (unsigned)app->active.amt103Count);
+    if (!startActiveDevices(app)) {
+        return;
+    }
     app->startUs = esp_timer_get_time();
-    app->nextScreenRefreshUs = app->startUs + app->screenRefreshUs;
-}
-
-void updateAngles(Sensors* sensors, double angles[Angle_Count]) {
-    angles[Angle_Turret] = captureMt6701Angle(&sensors->turret);
-    // angles[Angle_Shoulder] = captureMt6701Angle(&sensors->shoulder);
-    // angles[Angle_LittleNolan] = captureMt6701Angle(&sensors->littleNolan);
-
-    // angles[Angle_BigNolan] = captureAmt103Angle(&sensors->bigNolan);
-}
-
-static void formatAngle(char* text, size_t capacity, double angle) {
-    if (isfinite(angle)) {
-        snprintf(text, capacity, "%.2f", angle);
-    } else {
-        snprintf(text, capacity, "--");
-    }
-}
-
-void printScreen(const double angles[Angle_Count], int64_t elapsedUs, bool showHeader) {
-    const int64_t microsecondsPerMillisecond = 1000;
-    const uint64_t millisecondsPerSecond = 1000;
-    const size_t angleTextCapacity = 16;
-    char angleText[Angle_Count][angleTextCapacity];
-    formatAngle(angleText[Angle_Turret], sizeof(angleText[Angle_Turret]), angles[Angle_Turret]);
-    // formatAngle(angleText[Angle_Shoulder], sizeof(angleText[Angle_Shoulder]), angles[Angle_Shoulder]);
-    // formatAngle(angleText[Angle_LittleNolan], sizeof(angleText[Angle_LittleNolan]), angles[Angle_LittleNolan]);
-    // formatAngle(angleText[Angle_BigNolan], sizeof(angleText[Angle_BigNolan]), angles[Angle_BigNolan]);
-    uint64_t elapsedMs = elapsedUs / microsecondsPerMillisecond;
-
-    if (showHeader) {
-        Serial.println("   Time (s) | Turret (deg)");
-        // Serial.println("   Time (s) | Turret (deg) | Shoulder (deg) | Little Nolan (deg) | Big Nolan (deg)");
-    }
-    Serial.printf("%8llu.%03u | %12s\n",
-                  (unsigned long long)(elapsedMs / millisecondsPerSecond),
-                  (unsigned)(elapsedMs % millisecondsPerSecond),
-                  angleText[Angle_Turret]);
-    /*
-    Serial.printf("%8llu.%03u | %12s | %14s | %18s | %15s\n",
-                  (unsigned long long)(elapsedMs / millisecondsPerSecond),
-                  (unsigned)(elapsedMs % millisecondsPerSecond),
-                  angleText[Angle_Turret], angleText[Angle_Shoulder],
-                  angleText[Angle_LittleNolan], angleText[Angle_BigNolan]);
-    */
+    app->nextScreenRefreshUs = app->startUs;
+    app->running = true;
 }
 
 void loop() {
     Application* app = &applicationState;
-    int64_t currentTimeUs = esp_timer_get_time();
-    if (currentTimeUs < app->nextScreenRefreshUs) {
+    if (!app->running) {
+        delay(app->idleDelayMs);
+        return;
+    }
+    int64_t nowUs = esp_timer_get_time();
+    if (nowUs < app->nextScreenRefreshUs) {
         delay(app->idleDelayMs);
         return;
     }
 
-    double angles[Angle_Count] = {};
-    updateAngles(&app->sensors, angles);
-
-    currentTimeUs = esp_timer_get_time();
+    double angles[Component_Count];
+    captureAngles(app, angles);
+    nowUs = esp_timer_get_time();
     bool showHeader = app->displayedRows++ % app->rowsPerHeader == 0;
-    printScreen(angles, currentTimeUs - app->startUs, showHeader);
-    app->nextScreenRefreshUs = currentTimeUs + app->screenRefreshUs;
+    printScreen(&app->active, angles, nowUs - app->startUs, showHeader);
+    app->nextScreenRefreshUs = nowUs + app->screenRefreshUs;
 }
